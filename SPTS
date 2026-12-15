@@ -104,10 +104,10 @@ local SPOTS = {
         { "Fire Bath",       Vector3.new(356.39, 263.72, -493.12),   1e4,     10 },
         { "Ice Part",        Vector3.new(1635.67, 259.43, 2247.51),  1e5,     20 },
         { "Tornado",         Vector3.new(-2302.68, 977.26, 1070.85), 1e6,     50 },
-        { "Lava",            Vector3.new(-278.58, 281.39, 1006.94),  1e7,     100 },
-        { "Green Fire",      Vector3.new(-250.58, 286.79, 979.10),   1e9,     2000 },
-        { "Acid",            Vector3.new(-278.70, 281.39, 991.98),   1e11,    4e4 },
-        { "Red Acid Pool",   Vector3.new(-281.70, 281.42, 1010.73),  1e12,    8e5 },
+        { "Lava",            Vector3.new(-2042.27, 714.27, -1891.71), 1e7,    100 }, -- lava lake (saved with PosSaver)
+        { "Green Fire",      Vector3.new(-246.41, 286.79, 978.00),   1e9,     2000 },
+        { "Acid",            Vector3.new(-283.85, 281.41, 990.84),   1e11,    4e4 },
+        { "Red Acid Pool",   Vector3.new(-279.82, 281.42, 1008.83),  1e12,    8e5 },
     },
     FS = {
         { "Rock",            Vector3.new(434.52, 249.19, 989.29),    0,       10 },
@@ -133,9 +133,15 @@ local SPOTS = {
 }
 
 local ACTIVE_CHAIN = { level = 0 } -- (unused: chains are part of the BT ladder now)
-local function spotReq(statKey, idx)
+local function spotReqRaw(statKey, idx)
     local sp = SPOTS[statKey] and SPOTS[statKey][idx]
     return sp and sp[3] or 0
+end
+-- "Safe Body Toughness farm" (Settings): an area only counts as usable at 3x its requirement
+local function spotReq(statKey, idx)
+    local r = spotReqRaw(statKey, idx)
+    if statKey == "BT" and ui:GetValue("safeBT") == true then r = r * 3 end
+    return r
 end
 
 -- [6] NPCs — all 10 tiers from MonsterSpawns dump
@@ -393,6 +399,16 @@ local function bestSpotForStat(statKey)
         if curVal >= spotReq(statKey, i) then best = i end
     end
     return best
+end
+
+-- True when the stat is below the requirement of even the first area: nothing to walk to, so the
+-- character trains in place with the tool (push up for BT, meditate for PP) instead of standing in an area it cannot use
+local function noAreaUsable(statKey)
+    local spots = SPOTS[statKey]
+    if not spots or #spots == 0 then return false end
+    local v = readStat and readStat(statKey)
+    if not v then return false end -- stats not read yet: keep the old behaviour
+    return v < spotReq(statKey, 1)
 end
 
 -- Equipment helpers: find best equippable tier, equip tool by name
@@ -959,6 +975,7 @@ end)
 -- GUI clicking (Matcha without Pro has no firesignal/FireServer: use the real mouse)
 -- ============================================================
 local HAS_FIRESIGNAL = typeof(firesignal) == "function"
+local Util = {} -- alerts / stats / watchdog helpers, filled further down
 
 -- Matcha cannot read GuiObject.Visible (nil), so "shown" = no explicit false AND a non-empty rectangle
 -- inside the viewport (hidden quest buttons are parked off-screen, hidden GUIs have size 0)
@@ -1168,7 +1185,8 @@ local function talkToSath()
         if gui:IsA("ScreenGui") then
             local talkBtn = gui:FindFirstChild("QuestTalkBtn")
             if talkBtn and talkBtn:IsA("TextButton") and isShown(talkBtn) then
-                if not activate(talkBtn) then return end
+                if not activate(talkBtn) then return false end
+                dbg("talkToSath: talk button clicked")
                 task.wait(0.5)
                 local msgFrame = gui:FindFirstChild("QuestMsgFrame")
                 if msgFrame then
@@ -1181,10 +1199,74 @@ local function talkToSath()
                         end
                     end
                 end
-                return
+                return true
             end
         end
     end
+    return false
+end
+
+-- Sathopian (quest NPC): position from the dump (SathPart / QuestNPC.Sathopian)
+local SATH_POS = Vector3.new(497.62, 250.5, 893.5)
+
+-- Test button: walk to Sath, wait for the talk button, talk, report what happened
+function Util.talkTest(quiet)
+    if not alive() then if not quiet then ui:Notify({ Title = "Sath test", Content = "Character not alive" }) end; return false end
+    moveTo(SATH_POS)
+    local p = hrp()
+    local t0 = os.clock()
+    while ui.Alive and os.clock() - t0 < 8 do
+        p = hrp()
+        if p and dist(p.Position, SATH_POS) < 12 then break end
+        task.wait(0.2)
+    end
+    p = hrp()
+    local d = p and dist(p.Position, SATH_POS) or -1
+    dbg("Sath test: arrived dist=" .. string.format("%.1f", d))
+    local shown = false
+    t0 = os.clock()
+    while ui.Alive and os.clock() - t0 < 6 do
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        for _, gui in ipairs(pg and pg:GetChildren() or {}) do
+            local tb = gui:IsA("ScreenGui") and gui:FindFirstChild("QuestTalkBtn")
+            if tb and isShown(tb) then shown = true end
+        end
+        if shown then break end
+        task.wait(0.3)
+    end
+    if not shown then
+        dbg("Sath test: no talk button (not near Sath, or no quest to hand in)")
+        if not quiet then ui:Notify({ Title = "Sath test", Content = "Arrived (dist " .. string.format("%.0f", d) .. ") but no talk button appeared" }) end
+        return false, "nobutton"
+    end
+    local ok = talkToSath()
+    dbg("Sath test: talkToSath -> " .. tostring(ok))
+    if not quiet then ui:Notify({ Title = "Sath test", Content = ok and "Talked to Sath" or "Talk button found but click failed" }) end
+    return ok
+end
+
+-- After a claimed quest: walk to Sath, talk, walk back to the training spot.
+-- If Sath shows no talk button 3 times in a row, the claim arrow alone hands the quest in: stop trips for 10 min.
+Util.sathMiss, Util.sathOffUntil = 0, 0
+function Util.sathTrip()
+    if os.clock() < Util.sathOffUntil then return end
+    if not (isOn("smartFarm") and not isOn("autoKill") and alive()) then return end
+    local oldPause = state.pauseUntil
+    state.pauseUntil = os.clock() + 45 -- keeps the farm loop from walking back mid-conversation
+    local ok, why = Util.talkTest(true)
+    state.pauseUntil = (oldPause > os.clock()) and oldPause or 0 -- keep a flee pause that started meanwhile
+    if ok then
+        Util.sathMiss = 0
+    elseif why == "nobutton" then
+        Util.sathMiss = Util.sathMiss + 1
+        if Util.sathMiss >= 3 then
+            Util.sathOffUntil = os.clock() + 600
+            Util.sathMiss = 0
+            dbg("Sath trip: no talk button 3x, pausing trips for 10 min")
+        end
+    end
+    local sp = Util.wantedSpot()
+    if sp and alive() then moveTo(sp[2], sp[5] == true) end
 end
 
 -- Auto-claim quest completions
@@ -1195,7 +1277,7 @@ task.spawn(function()
             if claimQuest() then
                 ui:Notify({ Title = "Quest", Content = "Claimed completed quest!" })
                 task.wait(1)
-                talkToSath()
+                if not talkToSath() then pcall(Util.sathTrip) end
             end
         end
     end
@@ -1206,6 +1288,7 @@ end)
 -- ============================================================
 local EQUIP_TOOLS = {
     fist   = { name = "Fist Training",  vk = 0x31 },
+    pushup = { name = "Push Up",        vk = 0x32 }, -- BT tool: only needed before the first BT area is usable
     med    = { name = "Meditate",       vk = 0x33 },
     weight = { name = "Weight",         vk = 0x34 }, -- leg weights (MS/JF), tier picked in WeightFrame
     chain  = { name = "BTWeight",       vk = 0x35 }, -- BT chains, tier picked in BTWeightFrame
@@ -1223,6 +1306,7 @@ end
 
 local function smartEquip(e)
     if not alive() then return end
+    if Util.spending then return end -- token menu is open
     if equippedToolName() == e.name then return end
     local active = typeof(isrbxactive) ~= "function" or isrbxactive()
     if not active then -- keys would go to another window: do nothing until Roblox is focused again
@@ -1265,7 +1349,7 @@ end
 
 -- Tool choice follows the trained stat (Smart Farm only, no manual toggles):
 --  FS: best dumbbell once usable (spot irrelevant), else Fist Training at the spot
---  BT: best chain once usable, else Fist Training (trains FS at the same time)
+--  BT: best chain once usable, else Fist Training (trains FS at the same time); Push Up only while no area is usable
 --  PP: Meditate    MS/JF: best weight once usable
 -- The three equipment tools hold ONE item each; the tier is chosen in a ScreenGui frame that the
 -- tool's own script shows on equip (Weight/WeightFrame, BTWeight/BTWeightFrame, Fist Training2/FistUpgradeFrame).
@@ -1404,6 +1488,11 @@ end
 
 local function desiredTool()
     local key = state.mainTrain
+    -- Body Toughness below the first area: no area trains it yet, so Push Up trains it in place.
+    -- Inside the areas the area itself trains BT (Fist Training / chain are held on top of that).
+    if key == "BT" and noAreaUsable("BT") then
+        return { name = EQUIP_TOOLS.pushup.name, vk = EQUIP_TOOLS.pushup.vk }
+    end
     if key == "PP" then return { name = EQUIP_TOOLS.med.name, vk = EQUIP_TOOLS.med.vk } end
     local fist = { name = EQUIP_TOOLS.fist.name, vk = EQUIP_TOOLS.fist.vk }
     local kind = (key == "FS" and "db") or (key == "BT" and "chain") or "weight"
@@ -1528,6 +1617,12 @@ task.spawn(function()
                 if dumbbellActive() or dumbbellExpected() then
                     -- dumbbell needs no spot: stand on the side-training spot instead (or stay put)
                     sp = sideReady() and SPOTS[state.sideTrain][1] or nil
+                elseif noAreaUsable(state.mainTrain) then
+                    sp = nil -- below every area: train in place with the tool
+                    if state.inPlaceLog ~= state.mainTrain then
+                        state.inPlaceLog = state.mainTrain
+                        dbg("no usable area for " .. tostring(state.mainTrain) .. ": training in place")
+                    end
                 end
                 local hp = hrp()
                 if sp and not (hp and nearTarget(hp.Position, sp[2], REMOVE_DIST)) then moveTo(sp[2], sp[5] == true) end
@@ -1724,7 +1819,6 @@ end)
 -- ---- Stats Tab ----
 -- long tabs (Teleport, Farm) scroll instead of being cut into pages (drag the scrollbar on the right)
 pcall(function() ui:SetOverflow("Scroll") end)
-local Util = {} -- alerts / stats / watchdog helpers, filled further down
 local L = {} -- UI labels (one table instead of ~30 top-level locals: Matcha limits locals per function)
 local statsTab = ui:AddTab({ Title = "Stats" })
 
@@ -1789,7 +1883,7 @@ trainIsland:AddToggle({
             ui:Notify({ Title = "Smart Farm ON", Content = tostring(state.mainTrain) .. " spot " .. tostring(state.spotIndex)
                 .. " | target " .. tostring(sp and sp[1]) .. " | char " .. tostring(p ~= nil) .. " | alive " .. tostring(alive()) })
             -- with the dumbbell the farm loop picks the spot (side training), so no FS spot walk here
-            if sp and not (dumbbellActive() or dumbbellExpected()) then moveTo(sp[2], sp[5] == true) end
+            if sp and not (dumbbellActive() or dumbbellExpected() or noAreaUsable(state.mainTrain)) then moveTo(sp[2], sp[5] == true) end
         else stopMove() end
     end
 })
@@ -1838,7 +1932,7 @@ spotDropdown = trainIsland:AddDropdown({
         if isOn("smartFarm") then
             local sp = SPOTS[state.mainTrain] and SPOTS[state.mainTrain][idx]
             -- with the dumbbell the farm loop picks the spot (side training), so no FS spot walk here
-            if sp and not (dumbbellActive() or dumbbellExpected()) then moveTo(sp[2], sp[5] == true) end
+            if sp and not (dumbbellActive() or dumbbellExpected() or noAreaUsable(state.mainTrain)) then moveTo(sp[2], sp[5] == true) end
         end
     end
 })
@@ -1933,6 +2027,9 @@ local questTab = ui:AddTab({ Title = "Quests" })
 
 local questIsland = questTab:AddIsland({ Title = "Main Quest Progress" })
 L.questTierLabel   = questIsland:AddLabel({ Title = "Current: loading..." })
+questIsland:AddButton({ Title = "Test: go to Sath and talk", Callback = function()
+    task.spawn(function() pcall(Util.talkTest) end)
+end })
 L.questTask1Label  = questIsland:AddLabel({ Title = "" })
 L.questTask2Label  = questIsland:AddLabel({ Title = "" })
 L.questTask3Label  = questIsland:AddLabel({ Title = "" })
@@ -1995,8 +2092,8 @@ end })
 poiIsland:AddButton({ Title = "Dumbbell Area", Callback = function()
     teleport(Vector3.new(-486, 249, 1503))
 end })
-poiIsland:AddButton({ Title = "Spawn / Sath", Callback = function()
-    teleport(Vector3.new(130, 253, 182))
+poiIsland:AddButton({ Title = "Sath (quest NPC)", Callback = function()
+    teleport(SATH_POS)
 end })
 
 -- ---- Equipment Tab ----
@@ -2321,13 +2418,17 @@ task.spawn(function()
         if sp then
             local curVal = readStat(state.mainTrain) or 0
             local safeText = ""
-            if state.mainTrain == "BT" and spotReq("BT", state.spotIndex) > 0 then
-                local ratio = curVal / spotReq("BT", state.spotIndex)
+            if state.mainTrain == "BT" and spotReqRaw("BT", state.spotIndex) > 0 then
+                local ratio = curVal / spotReqRaw("BT", state.spotIndex)
                 if ratio >= 4 then safeText = " | Safe AFK"
                 elseif ratio >= 2 then safeText = " | Risky AFK"
                 else safeText = " | NOT safe" end
             end
-            L.spotInfoLabel:SetText("Mult x" .. fmt(sp[4]) .. safeText)
+            if noAreaUsable(state.mainTrain) then
+                L.spotInfoLabel:SetText("No area usable yet: training in place")
+            else
+                L.spotInfoLabel:SetText("Mult x" .. fmt(sp[4]) .. safeText)
+            end
         end
 
         -- Quest progress display (live GUI or fallback)
@@ -2717,6 +2818,10 @@ sessIsland:AddToggle({ Title = "Auto Rejoin on kick / disconnect", Flag = "autoR
     Description = "Reloads the hub after rejoin if queue_on_teleport exists" })
 sessIsland:AddToggle({ Title = "Pause clicks while I use mouse/keys", Flag = "userGuard", Default = true,
     Description = "Hub waits (max 4s) instead of grabbing the cursor or keys while you use them" })
+sessIsland:AddToggle({ Title = "Safe Body Toughness farm (3x req)", Flag = "safeBT", Default = false,
+    Description = "BT areas (incl. chain areas) are only used once your BT is 3x their requirement" })
+sessIsland:AddToggle({ Title = "Auto spend tokens", Flag = "autoSpend", Default = true,
+    Description = "Upgrades stat multipliers with tokens: quest stats first, then the trained stat" })
 sessIsland:AddToggle({ Title = "Stall watchdog", Flag = "watchdog", Default = true,
     Description = "No stat gain for 3/6/9 min: re-equips, resets, then alerts" })
 sessIsland:AddToggle({ Title = "Send alerts to webhook", Flag = "webhookOn", Default = false,
@@ -2755,7 +2860,7 @@ end)
 -- Config (JDUI built-in + custom state)
 -- ============================================================
 ui:SetConfig("SPTS_Hub")
-for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "autoFocus", "userGuard", "noclip" }) do
+for _, f in ipairs({ "autoProg", "autoQuest", "rotation", "antiAfk", "autoPlay", "fleeLowHp", "fleePlayers", "fleePlayersKill", "fleeRange", "autoSkills", "mainTrain", "sideTrain", "guiInsetY", "autoFocus", "userGuard", "safeBT", "autoSpend", "noclip" }) do
     dbg("flag " .. f .. " = " .. tostring(ui:GetValue(f)))
 end
 
@@ -2808,6 +2913,144 @@ function Util.wantedSpot()
     end
     return sp
 end
+
+-- ============================================================
+-- Auto spend tokens: upgrade stat multipliers (Menu > Info > plus button > Confirm)
+-- Order: stats of the open quest tasks (biggest gap first), then the trained stat.
+-- Each stat is upgraded until the multiplier stops changing (= not enough tokens).
+-- ============================================================
+Util.tokenFails = {}
+Util.spendLast = 0
+Util.minPrice = 200
+
+function Util.tokenCount()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local sg = pg and pg:FindFirstChild("ScreenGui")
+    local g = sg and sg:FindFirstChild("CurrentGemImgBtn")
+    local a = g and g:FindFirstChild("AmountTxtBtn")
+    if not a then return nil end
+    local ok, t = pcall(function() return a.Text end)
+    return ok and parseNumber(t) or nil
+end
+
+function Util.spendOrder()
+    local order, seen = {}, {}
+    local _, tasks = getQuestProgress()
+    local open = {}
+    for _, t in ipairs(tasks or {}) do
+        if t.stat and not t.done and t.target and t.target > 0 then
+            open[#open + 1] = { stat = t.stat, gap = t.target / math.max(t.cur or 1, 1) }
+        end
+    end
+    table.sort(open, function(a, b) return a.gap > b.gap end)
+    for _, o in ipairs(open) do
+        if not seen[o.stat] then seen[o.stat] = true; order[#order + 1] = o.stat end
+    end
+    if state.mainTrain and not seen[state.mainTrain] then order[#order + 1] = state.mainTrain end
+    return order
+end
+
+function Util.spendTokens()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local sg = pg and pg:FindFirstChild("ScreenGui")
+    local menu = sg and sg:FindFirstChild("MenuFrame")
+    local info = menu and menu:FindFirstChild("InfoFrame")
+    if not (sg and menu and info) then return 0 end
+    local order = Util.spendOrder()
+    local bought, actions = 0, 0
+    Util.spending = true
+    for _, stat in ipairs(order) do
+        local before, tries = readMult(stat), 0
+        while ui.Alive and actions < 60 and tries < 12 do
+            actions = actions + 1
+            local frame = info:FindFirstChild("UpgradeStatFrame")
+            if frame and isShown(frame) then
+                local sv = frame:FindFirstChild("Stat")
+                local cancel = frame:FindFirstChild("CancelTxtBtn")
+                local confirm = frame:FindFirstChild("ConfirmTxtBtn")
+                local price = nil
+                pcall(function() price = parseNumber(frame.GemImgBtn.AmountTxt.Text) end)
+                if sv and sv.Value ~= "" and sv.Value ~= stat and cancel then
+                    guiClick(cancel); task.wait(0.4)
+                else
+                    local tok = Util.tokenCount()
+                    if price and tok and tok < price then
+                        dbg("spend: " .. stat .. " costs " .. fmt(price) .. ", have " .. fmt(tok))
+                        if cancel then guiClick(cancel) end
+                        task.wait(0.4)
+                        break
+                    end
+                    if not (confirm and guiClick(confirm)) then break end
+                    task.wait(0.7)
+                    tries = tries + 1
+                    local after = readMult(stat)
+                    if after ~= before then
+                        bought = bought + 1
+                        if price and price < Util.minPrice then Util.minPrice = price end
+                        dbg("spend: " .. stat .. " " .. before .. " -> " .. after .. " for " .. tostring(price and fmt(price)))
+                        before = after
+                    else
+                        local f2 = info:FindFirstChild("UpgradeStatFrame")
+                        if f2 and isShown(f2) and cancel then guiClick(cancel); task.wait(0.4) end
+                        break -- no change: not enough tokens for this stat
+                    end
+                end
+            elseif isShown(info) then
+                local plus = info:FindFirstChild(stat .. "UpgradeImgBtn")
+                if not (plus and guiClick(plus)) then break end
+                task.wait(0.6)
+            elseif isShown(menu) then
+                local b = menu:FindFirstChild("InfoBtn")
+                if not (b and guiClick(b)) then break end
+                task.wait(0.6)
+            else
+                local b = sg:FindFirstChild("MenuBtn")
+                if not (b and guiClick(b)) then break end
+                task.wait(0.7)
+            end
+        end
+    end
+    -- close the menu again so the tool clicks keep working
+    for _ = 1, 3 do
+        if not isShown(menu) then break end
+        local frame = info:FindFirstChild("UpgradeStatFrame")
+        if frame and isShown(frame) and frame:FindFirstChild("CancelTxtBtn") then guiClick(frame.CancelTxtBtn); task.wait(0.4) end
+        local b = menu:FindFirstChild("CloseBtn") or sg:FindFirstChild("MenuBtn")
+        if b then guiClick(b) end
+        task.wait(0.6)
+    end
+    Util.spending = false
+    return bought
+end
+
+task.spawn(function()
+    local lastTok = nil
+    while ui.Alive do
+        task.wait(10)
+        pcall(function()
+            if ui:GetValue("autoSpend") == false then return end
+            if not (isOn("smartFarm") and alive() and os.clock() >= state.pauseUntil) then return end
+            if typeof(isrbxactive) == "function" and not isrbxactive() then return end
+            if MouseIO.userBusy() then return end
+            local now = os.clock()
+            local tok = Util.tokenCount()
+            local go
+            if tok then
+                go = tok >= Util.minPrice and (tok ~= lastTok or now - Util.spendLast > 600)
+            else
+                go = now - Util.spendLast > 300 -- token counter not readable: try every 5 min
+            end
+            if not go then return end
+            Util.spendLast = now
+            lastTok = tok
+            local n = Util.spendTokens()
+            Util.spending = false
+            if n > 0 then ui:Notify({ Title = "Tokens", Content = "Bought " .. n .. " upgrade(s)" }) end
+            lastTok = Util.tokenCount() or lastTok
+        end)
+        Util.spending = false
+    end
+end)
 
 -- Stall watchdog: the trained stat has not grown for minutes although Smart Farm is on
 task.spawn(function()
