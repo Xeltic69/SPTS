@@ -37,6 +37,6 @@ loadstring(httpget("https://raw.githubusercontent.com/Xeltic69/SPTS/refs/heads/m
 - Closing the UI unloads everything
 
 ## Notes
-- Needs Matcha. Tier menus are clicked with the mouse, so Roblox must be the active window (the hub can refocus it).
+- Needs Matcha. Tier menus are clicked with the mouse, so Roblox must be the active window.
 - Session stats are written to `workspace\spts_session_stats.txt`, debug log to `workspace\spts_hub_log.txt`.
 - The webhook for stall alerts is off by default; you enter your own URL.
